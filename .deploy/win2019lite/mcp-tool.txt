@@ -1,0 +1,70 @@
+server.registerTool(
+  "clicd_win2019_create",
+  {
+    title: "Create a Windows Server 2019 VM from the qcow2 master",
+    description:
+      "Fast path for the pre-installed Windows Server 2019 master on 独服. Creates the instance in the panel, " +
+      "clones it on the host, generates a random Administrator password for it and returns the RDP endpoint " +
+      "together with that password (also pushed to Telegram). Use this instead of clicd_create_container " +
+      "whenever the request is to open a 2019 / 精简版 2019 server.",
+    inputSchema: {
+      panel: panelField,
+      name: z.string().min(1).describe("Instance name"),
+      vcpu: z.number().int().min(1).optional().describe("vCPU (default 2)"),
+      ram_mb: z.number().int().min(512).optional().describe("RAM in MB (default 2048)"),
+      disk_gb: z.number().int().min(30).optional().describe("Disk in GB (default 30, the master's layout)"),
+      expires_at: z.string().optional().describe("Expiry timestamp, e.g. 2026-12-31 23:59:59"),
+      notify_telegram: z.boolean().optional().describe("Push the handover info to Telegram (default true)"),
+    },
+    annotations: { destructiveHint: false },
+  },
+  async ({ panel, name, vcpu, ram_mb, disk_gb, expires_at, notify_telegram }) => {
+    try {
+      const resolved = resolvePanel(panel);
+      const size = disk_gb || 30;
+      const payload = {
+        name,
+        template_id: WIN2019_SHELL_TEMPLATE,
+        virtualization: "kvm",
+        vcpu: vcpu || 2,
+        ram_mb: ram_mb || 2048,
+        disk_gb: size,
+        assign_nat: true,
+        port_mapping_count: 0,
+        ssh_auth_mode: "auto_password",
+      };
+      if (expires_at) payload.expires_at = expires_at;
+
+      await api(resolved.name, "POST", "/api/v1/containers", payload, CREATE_TIMEOUT);
+      const created = await findContainer(resolved.name, name);
+      if (!created) throw new Error(`instance "${name}" was created but could not be found afterwards`);
+
+      const host = hostFromPanel(resolved);
+      if (!host) throw new Error(`cannot derive the host name of panel "${resolved.name}"`);
+      const notify = notify_telegram === false ? "0" : "1";
+      const res = await sshHost(host, `${WIN2019_PROVISION_SCRIPT} ${created.id} ${size} ${notify}`);
+      if (res.code !== 0) {
+        throw new Error(
+          `provisioning failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-2000)}`
+        );
+      }
+
+      const out = res.stdout || "";
+      const pick = (key) => {
+        const m = out.match(new RegExp(`^${key}\\s*:\\s*(.+)$`, "m"));
+        return m ? m[1].trim() : "";
+      };
+      return ok({
+        panel: resolved.name,
+        container_id: created.id,
+        name,
+        rdp: pick("rdp"),
+        user: pick("user") || "Administrator",
+        password: pick("password"),
+        info_file: `/root/w2019-${created.id}.info`,
+      });
+    } catch (err) {
+      return fail(err);
+    }
+  }
+);

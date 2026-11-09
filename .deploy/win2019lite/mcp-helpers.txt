@@ -1,0 +1,53 @@
+// --- Windows 2019 master (qcow2 clone) --------------------------------------
+//
+// CLICD's Windows flow only knows how to install from an ISO. The operator keeps
+// a ready-made Windows Server 2019 qcow2 master on the host instead, and
+// /root/w2019-provision.sh clones it: it builds an overlay on the master,
+// injects a first-logon script that sets a fresh random Administrator password,
+// boots the VM and prints (and pushes to Telegram) the handover info.
+const WIN2019_SHELL_TEMPLATE =
+  process.env.CLICD_WIN2019_TEMPLATE || "custom-kvm-770d5fc03f";
+const WIN2019_PROVISION_SCRIPT =
+  process.env.CLICD_WIN2019_SCRIPT || "/root/w2019-provision.sh";
+
+function hostFromPanel(panel) {
+  try {
+    return new URL(panel.baseUrl).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function sshHost(host, command, timeoutMs = 900000) {
+  const key = process.env.CLICD_SSH_KEY || join(homedir(), ".ssh", "clicd_ed25519");
+  const port = process.env.CLICD_SSH_PORT || "22";
+  const args = [
+    "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "ConnectTimeout=10",
+    "-i", key,
+    "-p", String(port),
+    `root@${host}`,
+    command,
+  ];
+  return new Promise((resolve) => {
+    const child = spawn("ssh", args, { windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ code: -1, stdout, stderr: stderr + String(err) });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, stdout, stderr });
+    });
+  });
+}

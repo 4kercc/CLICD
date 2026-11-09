@@ -13,6 +13,9 @@
  *                    {"绿云":{"baseUrl":"http://1.2.3.4:8999","apiKey":"clicd_sk_..."}}
  *   CLICD_TIMEOUT_MS Default request timeout in ms (optional, 120000)
  *   CLICD_INSECURE   Set to "1" to accept self-signed HTTPS certificates
+ *   CLICD_WIN2019_TEMPLATE  Shell template for the 2019 master clones (default custom-kvm-770d5fc03f)
+ *   CLICD_WIN2019_SCRIPT    Host-side provisioning script (default /root/w2019-provision.sh)
+ *   CLICD_SSH_KEY / CLICD_SSH_PORT  SSH credentials used to run that script
  *
  * Local config (not committed):
  *   clicd-mcp.local.json  {"defaultPanel":"独服","panels":{"独服":{...},"绿云":{...}}}
@@ -22,6 +25,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -318,6 +323,59 @@ async function waitForImage(panelName, templateId, timeoutMs) {
   return last || { id: templateId, downloaded: false, error: "timed out waiting for image download" };
 }
 
+// --- Windows 2019 master (qcow2 clone) --------------------------------------
+//
+// CLICD's Windows flow only knows how to install from an ISO. The operator keeps
+// a ready-made Windows Server 2019 qcow2 master on the host instead, and
+// /root/w2019-provision.sh clones it: it builds an overlay on the master,
+// injects a first-logon script that sets a fresh random Administrator password,
+// boots the VM and prints (and pushes to Telegram) the handover info.
+const WIN2019_SHELL_TEMPLATE =
+  process.env.CLICD_WIN2019_TEMPLATE || "custom-kvm-770d5fc03f";
+const WIN2019_PROVISION_SCRIPT =
+  process.env.CLICD_WIN2019_SCRIPT || "/root/w2019-provision.sh";
+
+function hostFromPanel(panel) {
+  try {
+    return new URL(panel.baseUrl).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function sshHost(host, command, timeoutMs = 900000) {
+  const key = process.env.CLICD_SSH_KEY || join(homedir(), ".ssh", "clicd_ed25519");
+  const port = process.env.CLICD_SSH_PORT || "22";
+  const args = [
+    "-o", "BatchMode=yes",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "ConnectTimeout=10",
+    "-i", key,
+    "-p", String(port),
+    `root@${host}`,
+    command,
+  ];
+  return new Promise((resolve) => {
+    const child = spawn("ssh", args, { windowsHide: true });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => child.kill(), timeoutMs);
+    child.stdout.on("data", (d) => {
+      stdout += d.toString();
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString();
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({ code: -1, stdout, stderr: stderr + String(err) });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: code ?? -1, stdout, stderr });
+    });
+  });
+}
 const server = new McpServer({ name: "clicd", version: "1.1.0" });
 
 server.registerTool(
@@ -1000,6 +1058,76 @@ server.registerTool(
   }
 );
 
+server.registerTool(
+  "clicd_win2019_create",
+  {
+    title: "Create a Windows Server 2019 VM from the qcow2 master",
+    description:
+      "Fast path for the pre-installed Windows Server 2019 master on 独服. Creates the instance in the panel, " +
+      "clones it on the host, generates a random Administrator password for it and returns the RDP endpoint " +
+      "together with that password (also pushed to Telegram). Use this instead of clicd_create_container " +
+      "whenever the request is to open a 2019 / 精简版 2019 server.",
+    inputSchema: {
+      panel: panelField,
+      name: z.string().min(1).describe("Instance name"),
+      vcpu: z.number().int().min(1).optional().describe("vCPU (default 2)"),
+      ram_mb: z.number().int().min(512).optional().describe("RAM in MB (default 2048)"),
+      disk_gb: z.number().int().min(30).optional().describe("Disk in GB (default 30, the master's layout)"),
+      expires_at: z.string().optional().describe("Expiry timestamp, e.g. 2026-12-31 23:59:59"),
+      notify_telegram: z.boolean().optional().describe("Push the handover info to Telegram (default true)"),
+    },
+    annotations: { destructiveHint: false },
+  },
+  async ({ panel, name, vcpu, ram_mb, disk_gb, expires_at, notify_telegram }) => {
+    try {
+      const resolved = resolvePanel(panel);
+      const size = disk_gb || 30;
+      const payload = {
+        name,
+        template_id: WIN2019_SHELL_TEMPLATE,
+        virtualization: "kvm",
+        vcpu: vcpu || 2,
+        ram_mb: ram_mb || 2048,
+        disk_gb: size,
+        assign_nat: true,
+        port_mapping_count: 0,
+        ssh_auth_mode: "auto_password",
+      };
+      if (expires_at) payload.expires_at = expires_at;
+
+      await api(resolved.name, "POST", "/api/v1/containers", payload, CREATE_TIMEOUT);
+      const created = await findContainer(resolved.name, name);
+      if (!created) throw new Error(`instance "${name}" was created but could not be found afterwards`);
+
+      const host = hostFromPanel(resolved);
+      if (!host) throw new Error(`cannot derive the host name of panel "${resolved.name}"`);
+      const notify = notify_telegram === false ? "0" : "1";
+      const res = await sshHost(host, `${WIN2019_PROVISION_SCRIPT} ${created.id} ${size} ${notify}`);
+      if (res.code !== 0) {
+        throw new Error(
+          `provisioning failed (exit ${res.code}): ${(res.stderr || res.stdout).trim().slice(-2000)}`
+        );
+      }
+
+      const out = res.stdout || "";
+      const pick = (key) => {
+        const m = out.match(new RegExp(`^${key}\\s*:\\s*(.+)$`, "m"));
+        return m ? m[1].trim() : "";
+      };
+      return ok({
+        panel: resolved.name,
+        container_id: created.id,
+        name,
+        rdp: pick("rdp"),
+        user: pick("user") || "Administrator",
+        password: pick("password"),
+        info_file: `/root/w2019-${created.id}.info`,
+      });
+    } catch (err) {
+      return fail(err);
+    }
+  }
+);
 const transport = new StdioServerTransport();
 await server.connect(transport);
 console.error(
