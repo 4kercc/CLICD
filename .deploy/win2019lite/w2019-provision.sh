@@ -109,15 +109,25 @@ fi
 # The panel DNATs the RDP port to the IP it recorded for the instance, while the
 # guest gets its address over DHCP. Pin the MAC to that same address before the
 # first boot, otherwise a different lease makes the port mapping point nowhere.
-PANEL_IP=$(python3 - "$ID" <<'PY'
+# The address is written by the panel's own create task, so poll for it.
+panelfield() {
+    python3 - "$ID" "$1" <<'PY'
 import sqlite3
 import sys
 
 conn = sqlite3.connect("file:/root/.clicd/config.db?mode=ro", uri=True)
-row = conn.execute("select ip from containers where id=?", (int(sys.argv[1]),)).fetchone()
-print((row[0] if row else "") or "")
+row = conn.execute("select ip, ssh_port from containers where id=?", (int(sys.argv[1]),)).fetchone()
+if row:
+    print((row[0] if sys.argv[2] == "ip" else row[1]) or "")
 PY
-)
+}
+
+PANEL_IP=""
+for _ in $(seq 1 30); do
+    PANEL_IP=$(panelfield ip)
+    [ -n "$PANEL_IP" ] && break
+    sleep 2
+done
 MAC=$(virsh dumpxml "vm-$ID" 2>/dev/null | grep -oE "mac address='[^']+'" | head -1 | cut -d"'" -f2)
 if [ -n "$PANEL_IP" ] && [ -n "$MAC" ]; then
     virsh net-update default add ip-dhcp-host \
@@ -154,9 +164,14 @@ PY
     [ -n "$creds" ] || return 0
     token=$(echo "$creds" | awk '{print $1}')
     chat=$(echo "$creds" | awk '{print $2}')
-    curl -s -m 15 "https://api.telegram.org/bot${token}/sendMessage" \
+    # parse_mode=HTML so the values are <code> entities: one tap on them copies
+    # the text in every Telegram client, which is how the password gets used.
+    resp=$(curl -s -m 15 "https://api.telegram.org/bot${token}/sendMessage" \
         --data-urlencode "chat_id=${chat}" \
-        --data-urlencode "text=$1" >/dev/null 2>&1 || true
+        --data-urlencode "parse_mode=HTML" \
+        --data-urlencode "disable_web_page_preview=true" \
+        --data-urlencode "text=$1" 2>&1) || true
+    echo "$(date -Is) instance=${ID} ${resp}" >>/var/log/w2019-notify.log
 }
 
 GUEST_IP=""
@@ -166,13 +181,23 @@ for _ in $(seq 1 40); do
     [ -n "$GUEST_IP" ] && break
 done
 
-# Pick the mapping that actually lands on 3389: the panel also allocates an
-# "extra port" that DNATs to the same guest port number and would be reported
-# first if we just took the lowest comment match.
-HOST_PORT=$(iptables -t nat -S 2>/dev/null \
-    | grep "clicd-c${ID}-any-" \
-    | grep -- "--to-destination ${PANEL_IP:-$GUEST_IP}:3389" \
-    | grep -oE -- "--dport [0-9]+" | head -1 | awk '{print $2}' || true)
+# The panel's management port IS the host port that maps to guest 3389 for
+# Windows VMs, so take it straight from the database; fall back to the iptables
+# DNAT rule only if that is somehow empty.
+PANEL_IP=$(panelfield ip)
+HOST_PORT=""
+for _ in $(seq 1 15); do
+    HOST_PORT=$(panelfield ssh_port)
+    [ -n "$HOST_PORT" ] && break
+    sleep 2
+done
+if [ -z "$HOST_PORT" ]; then
+    RDP_RULES=$(iptables -t nat -S 2>/dev/null | grep "clicd-c${ID}-any-" || true)
+    HOST_PORT=$(echo "$RDP_RULES" | grep -- "--to-destination ${PANEL_IP:-$GUEST_IP}:3389" \
+        | grep -oE -- "--dport [0-9]+" | head -1 | awk '{print $2}' || true)
+    [ -n "$HOST_PORT" ] || HOST_PORT=$(echo "$RDP_RULES" | grep -- ":3389" \
+        | grep -oE -- "--dport [0-9]+" | head -1 | awk '{print $2}' || true)
+fi
 HOST_IP=$(ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | head -1 || true)
 
 # The RunOnce script fires a few seconds after the autologon, so give the guest
@@ -181,13 +206,13 @@ sleep 45
 
 {
     echo "instance : w2019 (container ID ${ID}, vm-${ID})"
-    echo "rdp      : ${HOST_IP}:${HOST_PORT:-<check panel>}   -> ${GUEST_IP}:3389"
+    echo "rdp      : ${HOST_IP}:${HOST_PORT}"
+    echo "guest    : ${GUEST_IP}:3389"
     echo "user     : Administrator"
     echo "password : ${PASS}"
 } | tee "/root/w2019-${ID}.info"
 
 notify_telegram "🖥 Windows Server 2019 已就绪 (ID ${ID} / vm-${ID})
-RDP   : ${HOST_IP}:${HOST_PORT:-见面板}
-用户  : Administrator
-密码  : ${PASS}
-内网  : ${GUEST_IP}:3389"
+RDP   : <code>${HOST_IP}:${HOST_PORT}</code>
+用户  : <code>Administrator</code>
+密码  : <code>${PASS}</code>"
