@@ -41,6 +41,17 @@ virsh dominfo "vm-$ID" >/dev/null 2>&1 || { echo "domain vm-$ID was never define
 rand() { ( set +o pipefail; LC_ALL=C tr -dc "$1" </dev/urandom | head -c "$2" ); }
 PASS="$(rand 'A-Za-z' 8)$(rand '0-9' 4)-$(rand 'a-z0-9' 4).$(rand '0-9' 4)"
 
+# Record the password before the long boot/wait section: if this run is
+# interrupted after the guest has already switched to it, the credential would
+# otherwise be lost and only a full re-provision could recover the instance.
+{
+    echo "instance : w2019 (container ID ${ID}, vm-${ID})"
+    echo "rdp      : -"
+    echo "guest    : -"
+    echo "user     : Administrator"
+    echo "password : ${PASS}"
+} > "/root/w2019-${ID}.info"
+
 virsh destroy "vm-$ID" >/dev/null 2>&1 || true
 sleep 1
 
