@@ -566,13 +566,15 @@ func (m *Manager) defineContainer(id int, vmName string, cfg lxc.ContainerConfig
 		if err := createOverlayDisk(ImagePath(image.ID), diskPath, cfg.DiskGB); err != nil {
 			return nil, err
 		}
+		// The template's baked-in login password applies to Linux images too:
+		// record it on the instance so clients (panel/MCP) show a working
+		// credential. Without one, leave the field empty instead of inventing a
+		// random password the image does not use.
+		winAdminPassword = strings.TrimSpace(image.DefaultPassword)
+		if winAdminPassword == "" {
+			sshPassword = ""
+		}
 		if image.IsWindows() {
-			winAdminPassword = strings.TrimSpace(image.DefaultPassword)
-			if winAdminPassword == "" {
-				// Do not invent a password the image does not have; an empty
-				// value tells the panel the credentials were not recorded.
-				sshPassword = ""
-			}
 			xml = windowsDomainXML(vmName, int(cfg.VCPU), cfg.RAMMB, diskPath, "", "", cfg.ExtraISO, mac, cfg.IOReadMBps, cfg.IOWriteMBps, cfg.NetworkDownMbps, cfg.NetworkUpMbps)
 		} else {
 			xml = domainXML(vmName, int(cfg.VCPU), cfg.RAMMB, diskPath, "", cfg.ExtraISO, mac, cfg.IOReadMBps, cfg.IOWriteMBps, cfg.NetworkDownMbps, cfg.NetworkUpMbps, image.Desktop != "")
