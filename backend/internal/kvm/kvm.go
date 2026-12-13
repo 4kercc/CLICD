@@ -208,7 +208,7 @@ func DownloadImageWithProgress(ctx context.Context, image Image, progress Downlo
 		return err
 	}
 	ext := ".qcow2"
-	if image.IsWindows() {
+	if image.IsWindows() && !image.IsDiskTemplate() {
 		ext = ".iso"
 	}
 	target := filepath.Join(cacheDir, image.ID+ext)
@@ -226,7 +226,7 @@ func DownloadImageWithProgress(ctx context.Context, image Image, progress Downlo
 	}
 	tmp := target + ".tmp"
 	_ = os.Remove(tmp)
-	if image.IsWindows() {
+	if image.IsWindows() && !image.IsDiskTemplate() {
 		if err := downloadFileWithValidator(ctx, image.URL, tmp, validateWindowsISOResponse(target), progress); err != nil {
 			_ = os.Remove(tmp)
 			return err
@@ -245,7 +245,7 @@ func DownloadImageWithProgress(ctx context.Context, image Image, progress Downlo
 			return err
 		}
 	}
-	if image.IsWindows() {
+	if image.IsWindows() && !image.IsDiskTemplate() {
 		if err := validateWindowsISO(tmp, target, image.IsWindowsPE()); err != nil {
 			_ = os.Remove(tmp)
 			return err
