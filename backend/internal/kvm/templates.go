@@ -11,17 +11,18 @@ import (
 )
 
 type Image struct {
-	ID          string `json:"id"`
-	Name        string `json:"name"`
-	Distro      string `json:"distro"`
-	Release     string `json:"release"`
-	Arch        string `json:"arch"`
-	Description string `json:"description"`
-	URL         string `json:"url"`
-	Desktop     string `json:"desktop,omitempty"`
-	Provisioner string `json:"provisioner,omitempty"`
-	SHA256      string `json:"sha256,omitempty"`
-	Custom      bool   `json:"custom,omitempty"`
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Distro          string `json:"distro"`
+	Release         string `json:"release"`
+	Arch            string `json:"arch"`
+	Description     string `json:"description"`
+	URL             string `json:"url"`
+	Desktop         string `json:"desktop,omitempty"`
+	Provisioner     string `json:"provisioner,omitempty"`
+	DefaultPassword string `json:"default_password,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	Custom          bool   `json:"custom,omitempty"`
 }
 
 func GetImages() []Image {
@@ -37,16 +38,17 @@ func GetImages() []Image {
 			continue
 		}
 		images = append(images, Image{
-			ID:          custom.ID,
-			Name:        custom.Name,
-			Distro:      custom.Distro,
-			Release:     custom.Release,
-			Arch:        custom.Arch,
-			Description: custom.Description,
-			URL:         custom.URL,
-			Provisioner: custom.Provisioner,
-			SHA256:      custom.SHA256,
-			Custom:      true,
+			ID:              custom.ID,
+			Name:            custom.Name,
+			Distro:          custom.Distro,
+			Release:         custom.Release,
+			Arch:            custom.Arch,
+			Description:     custom.Description,
+			URL:             custom.URL,
+			Provisioner:     custom.Provisioner,
+			DefaultPassword: custom.DefaultPassword,
+			SHA256:          custom.SHA256,
+			Custom:          true,
 		})
 	}
 	return images
@@ -226,7 +228,9 @@ func ImagePath(id string) string {
 	if img != nil {
 		safeID = img.ID
 	}
-	if img != nil && img.IsWindows() {
+	if img != nil && img.IsDiskTemplate() {
+		ext = ".qcow2"
+	} else if img != nil && img.IsWindows() {
 		ext = ".iso"
 	}
 	fileName := safeID + ext
@@ -244,10 +248,21 @@ func ImagePath(id string) string {
 }
 
 func (image Image) IsWindows() bool {
+	if image.Provisioner == config.KVMProvisionerDiskOverlay {
+		// A disk template is Windows only when its metadata says so; the image
+		// itself is a ready-to-boot qcow2 either way.
+		return strings.EqualFold(strings.TrimSpace(image.Distro), "windows")
+	}
 	return image.Provisioner == config.KVMProvisionerWindows10 ||
 		image.Provisioner == config.KVMProvisionerWindows11 ||
 		image.Provisioner == config.KVMProvisionerWindowsPE ||
 		strings.EqualFold(strings.TrimSpace(image.Distro), "windows")
+}
+
+// IsDiskTemplate reports whether the image is a ready-to-boot qcow2 disk whose
+// create path is "overlay + start" instead of "install from ISO".
+func (image Image) IsDiskTemplate() bool {
+	return image.Provisioner == config.KVMProvisionerDiskOverlay
 }
 
 func (image Image) IsWindowsPE() bool {

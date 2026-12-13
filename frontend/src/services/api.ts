@@ -151,6 +151,7 @@ export interface Template {
   variant?: string
   desktop?: string
   description: string
+  provisioner?: string
 }
 
 export interface CreateContainerRequest {
@@ -876,7 +877,8 @@ export interface CustomKVMImageInput {
   release: string
   arch: string
   url: string
-  provisioner?: 'linux-cloud-init' | 'windows-10' | 'windows-11' | 'windows-pe' | 'lxc-rootfs'
+  provisioner?: 'linux-cloud-init' | 'windows-10' | 'windows-11' | 'windows-pe' | 'disk-overlay' | 'lxc-rootfs'
+  default_password?: string
   sha256?: string
 }
 

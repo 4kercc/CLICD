@@ -100,7 +100,8 @@ cp clicd-mcp.example.json clicd-mcp.local.json
 | `clicd_list_templates` | 列出**已下载且已启用**、可直接建机的镜像 |
 | `clicd_list_containers` | 列出实例（可按 LXC/KVM、运行状态过滤） |
 | `clicd_get_container` | 查看单台实例完整信息 |
-| `clicd_create_container` | 创建一台 LXC 容器或 KVM 虚拟机 |
+| `clicd_create_container` | 创建一台 LXC 容器或 KVM 虚拟机（只创建，不启动） |
+| `clicd_create_from_template` | **qcow2 模板一键建机**：创建 + 启动 + 等 IP，返回 RDP/SSH 地址和模板密码 |
 | `clicd_batch_create` | 批量创建多台实例 |
 | `clicd_start_container` / `clicd_stop_container` / `clicd_restart_container` | 开关机/重启（等待任务完成） |
 | `clicd_delete_container` | 删除实例及其磁盘（破坏性） |
@@ -156,6 +157,28 @@ cp clicd-mcp.example.json clicd-mcp.local.json
 ```
 
 > `template_id` 先用 `clicd_list_templates`（可直接建机）或 `clicd_list_all_images`（含未下载）查询。创建时如果省略 `virtualization`，服务会根据模板自动判断 LXC/KVM。
+
+**从 qcow2 模板一键开一台（推荐，最快的开机器方式）**：
+
+前提：镜像已在面板「镜像管理 → 第三方镜像 → qcow2 模板直启」注册并启用（`clicd_list_templates` 里
+`provisioner` 为 `disk-overlay`）。之后一次调用即可完成创建、启动并等待客户机上线：
+
+```json
+{
+  "panel": "独服",
+  "name": "win-2022-demo",
+  "vcpu": 4,
+  "ram_mb": 4096,
+  "disk_gb": 50
+}
+```
+
+- 省略 `template_id` 时自动选择该面板第一张已启用的 `disk-overlay` 镜像；
+- 返回 `endpoint`（如 `192.3.170.78:22004`）、`endpoint_kind`、`user`、`password`、`guest_ip`、`ready`；
+- Windows 模板会自动分配 RDP 端口，`password` 就是镜像注册时填的「默认登录密码」；
+- 磁盘小于模板虚拟容量时后端会自动抬高到模板容量；
+- 想指定特定模板/端口/到期时间时再传 `template_id` / `management_port` / `expires_at`。
+
 
 ## 冒烟测试
 

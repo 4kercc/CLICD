@@ -900,6 +900,10 @@ const (
 	KVMProvisionerWindows10      = "windows-10"
 	KVMProvisionerWindows11      = "windows-11"
 	KVMProvisionerWindowsPE      = "windows-pe"
+	// KVMProvisionerDiskOverlay marks a ready-to-boot qcow2 disk template. The
+	// create path builds an overlay from the cached image and starts the VM
+	// directly, with no installer ISO or unattended answer file.
+	KVMProvisionerDiskOverlay = "disk-overlay"
 )
 
 // CustomKVMImage is an administrator-defined KVM image source.
@@ -912,8 +916,12 @@ type CustomKVMImage struct {
 	Arch        string `json:"arch"`
 	URL         string `json:"url"`
 	Provisioner string `json:"provisioner"`
-	SHA256      string `json:"sha256,omitempty"`
-	CreatedAt   string `json:"created_at"`
+	// DefaultPassword is the baked-in login password for a disk-overlay image.
+	// It is copied into each VM created from the template so the panel can show
+	// the credentials that actually work.
+	DefaultPassword string `json:"default_password,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	CreatedAt       string `json:"created_at"`
 }
 
 // CustomLXCImage is an administrator-defined LXC rootfs archive source.

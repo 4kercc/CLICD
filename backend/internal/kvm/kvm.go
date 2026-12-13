@@ -550,7 +550,34 @@ func (m *Manager) defineContainer(id int, vmName string, cfg lxc.ContainerConfig
 
 	var xml string
 	winAdminPassword := ""
-	if IsWindowsImage(image.ID) {
+	if image.IsDiskTemplate() {
+		// Ready-to-boot qcow2 template: create an overlay from the cached disk
+		// and start it directly. No installer ISO, no unattended answer file.
+		if cfg.VCPU < 1 {
+			cfg.VCPU = 1
+		}
+		if cfg.RAMMB < 1024 {
+			cfg.RAMMB = 1024
+		}
+		if sizeGB, err := qcow2VirtualSizeGB(ImagePath(image.ID)); err == nil && cfg.DiskGB < sizeGB {
+			cfg.DiskGB = sizeGB
+		}
+		cfg.ReportProgress("disk", "从 qcow2 模板创建系统磁盘")
+		if err := createOverlayDisk(ImagePath(image.ID), diskPath, cfg.DiskGB); err != nil {
+			return nil, err
+		}
+		if image.IsWindows() {
+			winAdminPassword = strings.TrimSpace(image.DefaultPassword)
+			if winAdminPassword == "" {
+				// Do not invent a password the image does not have; an empty
+				// value tells the panel the credentials were not recorded.
+				sshPassword = ""
+			}
+			xml = windowsDomainXML(vmName, int(cfg.VCPU), cfg.RAMMB, diskPath, "", "", cfg.ExtraISO, mac, cfg.IOReadMBps, cfg.IOWriteMBps, cfg.NetworkDownMbps, cfg.NetworkUpMbps)
+		} else {
+			xml = domainXML(vmName, int(cfg.VCPU), cfg.RAMMB, diskPath, "", cfg.ExtraISO, mac, cfg.IOReadMBps, cfg.IOWriteMBps, cfg.NetworkDownMbps, cfg.NetworkUpMbps, image.Desktop != "")
+		}
+	} else if IsWindowsImage(image.ID) {
 		minVCPU, minRAMMB, minDiskGB := windowsMinimumResources(image.ID)
 		if cfg.VCPU < minVCPU {
 			cfg.VCPU = minVCPU
@@ -1072,7 +1099,7 @@ func (m *Manager) ReinstallContainer(id int, templateID string, authConfig ...lx
 	normalizeKVMManagementPortMapping(c)
 	c.Status = "stopped"
 	config.SaveConfig()
-	if IsWindowsImage(templateID) {
+	if IsWindowsImage(templateID) && !image.IsDiskTemplate() {
 		return nil
 	}
 	return m.StartContainer(id)
@@ -1268,7 +1295,7 @@ func (m *Manager) ensureDomainDefinition(c *config.Container) error {
 		winISO := ""
 		if c.BootMedia != "" {
 			winISO = c.BootMedia
-		} else if img := FindImage(c.Template); img != nil && img.IsWindows() {
+		} else if img := FindImage(c.Template); img != nil && img.IsWindows() && !img.IsDiskTemplate() {
 			isoCandidate := ImagePath(c.Template)
 			if _, err := os.Stat(isoCandidate); err == nil {
 				winISO = isoCandidate
@@ -2849,6 +2876,30 @@ func createOverlayDisk(base, target string, diskGB int) error {
 	}
 	_ = os.Chmod(target, 0644)
 	return nil
+}
+
+// qcow2VirtualSizeGB returns the virtual (guest-visible) size of a qcow2 image
+// rounded up to whole GiB. Disk templates cannot be resized below their backing
+// size, so the create path uses this to lift a too-small request.
+func qcow2VirtualSizeGB(path string) (int, error) {
+	output, err := exec.Command("qemu-img", "info", "--output=json", path).Output()
+	if err != nil {
+		return 0, err
+	}
+	var info struct {
+		VirtualSize int64 `json:"virtual-size"`
+	}
+	if err := json.Unmarshal(output, &info); err != nil {
+		return 0, err
+	}
+	if info.VirtualSize <= 0 {
+		return 0, fmt.Errorf("invalid virtual size for %s", path)
+	}
+	gb := int((info.VirtualSize + (1 << 30) - 1) >> 30)
+	if gb < 1 {
+		gb = 1
+	}
+	return gb, nil
 }
 
 func (m *Manager) MountVirtioISO(id int, mount bool) error {

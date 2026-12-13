@@ -77,6 +77,8 @@ export default function CreateContainerModal({ isOpen, onClose, onSuccess, exist
   const [ipv6Status, setIPv6Status] = useState<IPv6Status | null>(null)
   const [nameError, setNameError] = useState('')
   const [initScriptOpen, setInitScriptOpen] = useState(false)
+  // KVM 装机方式：ISO 安装 or 选择已注册的 qcow2 模板直接建 overlay 启动。
+  const [kvmCreateMode, setKvmCreateMode] = useState<'install' | 'template'>('install')
 
   useEffect(() => {
     if (isOpen) setCurrentStep(0)
@@ -91,7 +93,10 @@ export default function CreateContainerModal({ isOpen, onClose, onSuccess, exist
         registerTemplateKinds(data)
         setTemplates(data)
         setForm((prev) => {
-          const templateID = data.some((item) => item.id === prev.template_id) ? prev.template_id : (data[0]?.id || '')
+          const candidates = prev.virtualization === 'kvm'
+            ? data.filter((item) => (kvmCreateMode === 'template' ? item.provisioner === 'disk-overlay' : item.provisioner !== 'disk-overlay'))
+            : data
+          const templateID = candidates.some((item) => item.id === prev.template_id) ? prev.template_id : (candidates[0]?.id || '')
           const allowed = new Set(data.map((item) => item.id))
           const selectedAllowedIDs = (prev.allowed_image_ids || []).filter((id) => allowed.has(id))
           return applyTemplateDefaults({
@@ -125,7 +130,7 @@ export default function CreateContainerModal({ isOpen, onClose, onSuccess, exist
       .then((res) => setHostReport(res.data.data || null))
       .catch(() => setHostReport(null))
 
-  }, [isOpen, form.virtualization])
+  }, [isOpen, form.virtualization, kvmCreateMode])
 
   useEffect(() => {
     if (!isOpen) return
@@ -205,6 +210,22 @@ export default function CreateContainerModal({ isOpen, onClose, onSuccess, exist
   const natPreviewMappings = customNATMappings.length > 0 ? customNATMappings : autoPortMappings
   const sshPortPreview = managementPort || natAllocationPreview.managementPort
   const selectedTemplate = templates.find((template) => template.id === form.template_id)
+  const modeTemplates = useMemo(() => {
+    if (form.virtualization !== 'kvm') return templates
+    return templates.filter((template) => (kvmCreateMode === 'template' ? template.provisioner === 'disk-overlay' : template.provisioner !== 'disk-overlay'))
+  }, [templates, form.virtualization, kvmCreateMode])
+
+  const switchKvmCreateMode = (mode: 'install' | 'template') => {
+    setKvmCreateMode(mode)
+    const pool = templates.filter((template) => (mode === 'template' ? template.provisioner === 'disk-overlay' : template.provisioner !== 'disk-overlay'))
+    const nextID = pool.some((template) => template.id === form.template_id) ? form.template_id : (pool[0]?.id || '')
+    setForm((prev) => applyTemplateDefaults({
+      ...prev,
+      template_id: nextID,
+      allowed_image_ids: prev.image_limit_configured ? prev.allowed_image_ids : (nextID ? [nextID] : []),
+      image_limit_configured: true,
+    }))
+  }
   const selectedStoragePool = storagePools.find((pool) => pool.id === form.storage_pool_id)
   const selectedAllowedImages = templates.filter((template) => (form.allowed_image_ids || []).includes(template.id))
   const networkSummary = form.assign_ipv4
@@ -475,16 +496,44 @@ export default function CreateContainerModal({ isOpen, onClose, onSuccess, exist
 
           {currentStep === 1 && (
             <>
-          <Field label={`要安装的系统（单选，决定本次装出的系统）`}>
-            {templates.length === 0 ? (
+          {form.virtualization === 'kvm' && (
+            <Field label="装机方式">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => switchKvmCreateMode('install')}
+                  className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${kvmCreateMode === 'install' ? 'border-black bg-black text-white' : 'border-gray-300 bg-white text-gray-800 hover:bg-gray-50'}`}
+                >
+                  <span className="block text-sm font-medium">系统安装（ISO）</span>
+                  <span className={`mt-0.5 block ${kvmCreateMode === 'install' ? 'text-gray-300' : 'text-gray-500'}`}>从官方 ISO 无人值守安装</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchKvmCreateMode('template')}
+                  className={`rounded-md border px-3 py-2 text-left text-xs transition-colors ${kvmCreateMode === 'template' ? 'border-black bg-black text-white' : 'border-gray-300 bg-white text-gray-800 hover:bg-gray-50'}`}
+                >
+                  <span className="block text-sm font-medium">qcow2 模板（直接启动）</span>
+                  <span className={`mt-0.5 block ${kvmCreateMode === 'template' ? 'text-gray-300' : 'text-gray-500'}`}>直接从模板盘建 overlay，免安装</span>
+                </button>
+              </div>
+              {kvmCreateMode === 'template' && (
+                <p className="mt-2 text-xs text-gray-500">选择已注册的 qcow2 镜像，创建时自动生成 overlay 并启动，无需再单独导入磁盘。</p>
+              )}
+            </Field>
+          )}
+          <Field label={form.virtualization === 'kvm' && kvmCreateMode === 'template' ? '选择 qcow2 模板镜像（单选）' : '要安装的系统（单选，决定本次装出的系统）'}>
+            {modeTemplates.length === 0 ? (
               <div className="text-sm text-amber-600 bg-amber-50 border border-amber-200 rounded-md px-3 py-2">
-                暂无可用的{form.virtualization === 'kvm' ? ' KVM' : ' LXC'}系统镜像，请先在「镜像管理」中下载镜像模板。
+                {form.virtualization === 'kvm' && kvmCreateMode === 'template'
+                  ? '暂无可用的 qcow2 模板镜像，请先在「镜像管理」中注册 disk-overlay 镜像。'
+                  : `暂无可用的${form.virtualization === 'kvm' ? ' KVM' : ' LXC'}系统镜像，请先在「镜像管理」中下载镜像模板。`}
               </div>
             ) : (
               <div className="grid gap-2 sm:grid-cols-2">
-                {templates.map((template) => {
+                {modeTemplates.map((template) => {
                   const selected = template.id === form.template_id
                   const windows = isWindowsTemplate(template.id)
+                  const diskTemplate = template.provisioner === 'disk-overlay'
                   return (
                     <button
                       key={template.id}
@@ -500,7 +549,12 @@ export default function CreateContainerModal({ isOpen, onClose, onSuccess, exist
                         {selected && <Check className="h-3 w-3 text-black" />}
                       </span>
                       <span className="min-w-0">
-                        <span className="block truncate font-medium">{template.name}</span>
+                        <span className="block truncate font-medium">
+                          {template.name}
+                          {diskTemplate && (
+                            <span className={`ml-1.5 rounded px-1 py-0.5 text-[10px] ${selected ? 'bg-white/20 text-white' : 'bg-emerald-50 text-emerald-700'}`}>qcow2 直启</span>
+                          )}
+                        </span>
                         <span className={`block ${selected ? 'text-gray-300' : 'text-gray-500'}`}>
                           {template.arch} · {template.distro} {template.release}
                           {windows ? ' · Windows' : ''}

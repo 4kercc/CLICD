@@ -296,6 +296,21 @@ async function waitForTask(panelName, taskId, timeoutMs) {
   return last || { id: taskId, status: "unknown", error: "timed out waiting for task" };
 }
 
+/** Poll one instance until it is running and has an IP (guest DHCP/agent up). */
+async function waitForRunningContainer(panelName, id, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    const list = await api(panelName, "GET", "/api/v1/containers");
+    last = (list || []).find((c) => String(c.id) === String(id)) || last;
+    if (last && last.status === "running" && (last.ip || last.ipv6)) {
+      return { container: last, ready: true };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  return { container: last, ready: false };
+}
+
 async function queuedAction(panelName, identifier, action) {
   const method = action === "delete" ? "DELETE" : "POST";
   const data = await api(
@@ -435,6 +450,7 @@ server.registerTool(
     title: "List creatable images",
     description:
       "List enabled AND downloaded images/templates, ready to use as template_id. " +
+      "Images with provisioner=disk-overlay are ready-to-boot qcow2 templates for clicd_create_from_template. " +
       "On a fresh panel this may be empty — use clicd_list_all_images + clicd_download_image first.",
     inputSchema: {
       panel: panelField,
@@ -614,7 +630,8 @@ server.registerTool(
     title: "Create an LXC container or KVM VM",
     description:
       "Create one instance. Requires name and template_id. Omit virtualization to auto-detect it from the template. " +
-      "Returns the created instance summary (including NAT ports and SSH credentials) when available.",
+      "Returns the created instance summary (including NAT ports and SSH credentials) when available. " +
+      "For ready-to-boot qcow2 templates (provisioner=disk-overlay) prefer clicd_create_from_template, which also starts the VM and waits for its IP.",
     inputSchema: { panel: panelField, ...containerSpecSchema },
     annotations: { destructiveHint: false },
   },
@@ -632,6 +649,109 @@ server.registerTool(
         created: true,
         request: payload,
         container: created ? summarizeContainer(resolved.name, created) : { name: args.name },
+      });
+    } catch (err) {
+      return fail(err);
+    }
+  }
+);
+
+server.registerTool(
+  "clicd_create_from_template",
+  {
+    title: "Create a VM from a qcow2 template (create + start + wait)",
+    description:
+      "One-call fast path for ready-to-boot qcow2 templates (provisioner=disk-overlay): creates the KVM instance, " +
+      "starts it, waits until the guest is online with an IP and returns the RDP/SSH endpoint plus the template's " +
+      "login password. No ISO install and no separate disk import. Omit template_id to use the first enabled " +
+      "disk-overlay image on the panel. For ISO-install templates use clicd_create_container instead.",
+    inputSchema: {
+      panel: panelField,
+      name: z.string().min(1).describe("Instance name (unique)"),
+      template_id: z.string().optional().describe("qcow2 template image ID; default: first enabled disk-overlay image"),
+      vcpu: z.number().int().min(1).optional().describe("vCPU (default 2)"),
+      ram_mb: z.number().int().min(512).optional().describe("RAM in MB (default 2048)"),
+      disk_gb: z.number().int().min(1).optional().describe("Disk in GB (default 30; raised to the template's virtual size if smaller)"),
+      management_port: z.number().int().min(1).max(65535).optional().describe("Specific NAT host port for RDP/SSH"),
+      expires_at: z.string().optional().describe("Expiry timestamp, e.g. 2026-12-31 23:59:59"),
+      wait_seconds: z.number().int().min(10).max(1800).optional().describe("How long to wait for the guest to come online (default 240)"),
+    },
+    annotations: { destructiveHint: false },
+  },
+  async ({ panel, name, template_id, vcpu, ram_mb, disk_gb, management_port, expires_at, wait_seconds }) => {
+    try {
+      const resolved = resolvePanel(panel);
+      const images = (await api(resolved.name, "GET", "/api/v1/images/enabled?type=kvm")) || [];
+      const diskTemplates = images.filter((img) => img.provisioner === "disk-overlay");
+      let template = null;
+      if (template_id) {
+        template = images.find((img) => img.id === template_id) || null;
+        if (!template) throw new Error(`template is not enabled/downloaded on this panel: ${template_id}`);
+        if (template.provisioner !== "disk-overlay") {
+          throw new Error(
+            `template ${template_id} is not a ready-to-boot qcow2 template (provisioner=${template.provisioner || "iso"}); ` +
+              "use clicd_create_container for ISO installs"
+          );
+        }
+      } else {
+        template = diskTemplates[0] || null;
+        if (!template) {
+          throw new Error(
+            "no enabled disk-overlay (qcow2 template) image on this panel; register one in 镜像管理 → 第三方镜像 → qcow2 模板直启"
+          );
+        }
+      }
+
+      const payload = {
+        name,
+        template_id: template.id,
+        virtualization: "kvm",
+        vcpu: vcpu || 2,
+        ram_mb: ram_mb || 2048,
+        disk_gb: disk_gb || 30,
+        assign_nat: true,
+        port_mapping_count: 0,
+        ssh_auth_mode: "auto_password",
+      };
+      if (management_port) payload.management_port = management_port;
+      if (expires_at) payload.expires_at = expires_at;
+
+      await api(resolved.name, "POST", "/api/v1/containers", payload, CREATE_TIMEOUT);
+      const created = await findContainer(resolved.name, name);
+      if (!created) throw new Error(`instance "${name}" was created but could not be found afterwards`);
+
+      const start = await queuedAction(resolved.name, created.id, "start");
+      const { container, ready } = await waitForRunningContainer(
+        resolved.name,
+        created.id,
+        (wait_seconds || 240) * 1000
+      );
+      const final = container || (await findContainer(resolved.name, created.id)) || created;
+      const summary = summarizeContainer(resolved.name, final);
+      const rdpMapping = (final.port_mappings || []).find((m) => m.container_port === 3389);
+      const sshMapping = (final.port_mappings || []).find((m) => m.container_port === 22);
+      const host = hostFromPanel(resolved);
+      const mapping = rdpMapping || sshMapping;
+      const endpoint = mapping ? `${host}:${mapping.host_port}` : "";
+
+      return ok({
+        panel: resolved.name,
+        template: {
+          id: template.id,
+          name: template.name,
+          distro: template.distro,
+          release: template.release,
+          provisioner: template.provisioner,
+        },
+        ready,
+        container: summary,
+        endpoint,
+        endpoint_kind: rdpMapping ? "rdp" : sshMapping ? "ssh" : undefined,
+        host_port: mapping ? mapping.host_port : undefined,
+        guest_ip: final.ip || final.ipv6 || "",
+        user: rdpMapping ? "Administrator" : "root",
+        password: final.ssh_password || "",
+        start_task: start?.task,
       });
     } catch (err) {
       return fail(err);

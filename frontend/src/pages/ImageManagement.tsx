@@ -297,6 +297,7 @@ const emptyCustomImage = (arch: string, virtualization: 'lxc' | 'kvm'): CustomKV
   arch,
   url: '',
   provisioner: virtualization === 'lxc' ? 'lxc-rootfs' : 'linux-cloud-init',
+  default_password: '',
   sha256: '',
 })
 
@@ -315,7 +316,8 @@ function CustomKVMImageModal({
   const [form, setForm] = useState<CustomKVMImageInput>(() => emptyCustomImage(arch, virtualization))
   const [submitting, setSubmitting] = useState(false)
   const [formError, setFormError] = useState('')
-  const windows = virtualization === 'kvm' && form.provisioner !== 'linux-cloud-init'
+  const diskTemplate = form.provisioner === 'disk-overlay'
+  const windows = virtualization === 'kvm' && form.provisioner !== 'linux-cloud-init' && !diskTemplate
 
   useEffect(() => {
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -325,13 +327,20 @@ function CustomKVMImageModal({
     return () => window.removeEventListener('keydown', closeOnEscape)
   }, [onClose, submitting])
 
-  const updateProvisioner = (provisioner: 'linux-cloud-init' | 'windows-10' | 'windows-11' | 'windows-pe') => {
-    setForm((current) => ({
-      ...current,
-      provisioner,
-      distro: provisioner === 'linux-cloud-init' ? (current.distro === 'windows' || current.distro === 'wepe' ? '' : current.distro) : (provisioner === 'windows-pe' ? 'wepe' : 'windows'),
-      release: provisioner === 'windows-10' ? '10' : provisioner === 'windows-11' ? '11' : provisioner === 'windows-pe' ? 'pe' : (current.distro === 'windows' ? '' : current.release),
-    }))
+  const updateProvisioner = (provisioner: 'linux-cloud-init' | 'windows-10' | 'windows-11' | 'windows-pe' | 'disk-overlay') => {
+    setForm((current) => {
+      if (provisioner === 'disk-overlay') {
+        // Ready-to-boot qcow2: keep distro/release editable (windows/2022,
+        // ubuntu/noble, ...). distro=windows turns on Windows VM defaults.
+        return { ...current, provisioner, distro: current.distro || 'windows', release: current.release || '2022' }
+      }
+      return {
+        ...current,
+        provisioner,
+        distro: provisioner === 'linux-cloud-init' ? (current.distro === 'windows' || current.distro === 'wepe' ? '' : current.distro) : (provisioner === 'windows-pe' ? 'wepe' : 'windows'),
+        release: provisioner === 'windows-10' ? '10' : provisioner === 'windows-11' ? '11' : provisioner === 'windows-pe' ? 'pe' : (current.distro === 'windows' ? '' : current.release),
+      }
+    })
   }
 
   const submit = async () => {
@@ -383,18 +392,19 @@ function CustomKVMImageModal({
         <div className="max-h-[72vh] space-y-5 overflow-y-auto px-5 py-4">
           {virtualization === 'kvm' && <div>
             <label className="text-sm font-medium text-gray-700 dark:text-gray-200">{t('无人值守安装模板')}</label>
-            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-4">
+            <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
               {([
                 ['linux-cloud-init', 'Linux cloud-init', 'QCOW2 / IMG'],
                 ['windows-10', 'Windows 10', '官方安装 ISO'],
                 ['windows-11', 'Windows 11', '官方安装 ISO'],
                 ['windows-pe', 'WinPE / WePE', 'PE 维护 ISO'],
+                ['disk-overlay', 'qcow2 模板直启', '免安装，直接启动'],
               ] as const).map(([value, label, hint]) => (
                 <button
                   key={value}
                   type="button"
                   onClick={() => updateProvisioner(value)}
-                  disabled={arch !== 'amd64' && value !== 'linux-cloud-init'}
+                  disabled={arch !== 'amd64' && value !== 'linux-cloud-init' && value !== 'disk-overlay'}
                   className={`rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                     form.provisioner === value
                       ? 'border-black bg-gray-50 dark:border-white dark:bg-gray-800'
@@ -406,6 +416,11 @@ function CustomKVMImageModal({
                 </button>
               ))}
             </div>
+            {diskTemplate && (
+              <p className="mt-2 text-xs text-gray-500 dark:text-gray-400">
+                {t('直接以该 qcow2 为母盘创建 overlay 并启动，无需安装；distro 填 windows 可启用 Windows 默认配置（SATA/e1000e/RDP）。')}
+              </p>
+            )}
           </div>}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -421,11 +436,11 @@ function CustomKVMImageModal({
             </label>
             <label className="text-sm text-gray-700 dark:text-gray-200">
               {t('发行版')}
-              <input className={inputClass} value={form.distro} disabled={windows} maxLength={64} onChange={(event) => setForm({ ...form, distro: event.target.value })} placeholder="ubuntu" />
+              <input className={inputClass} value={form.distro} disabled={windows} maxLength={64} onChange={(event) => setForm({ ...form, distro: event.target.value })} placeholder={diskTemplate ? 'windows' : 'ubuntu'} />
             </label>
             <label className="text-sm text-gray-700 dark:text-gray-200">
               {t('版本 / 代号')}
-              <input className={inputClass} value={form.release} disabled={windows} maxLength={64} onChange={(event) => setForm({ ...form, release: event.target.value })} placeholder="noble" />
+              <input className={inputClass} value={form.release} disabled={windows} maxLength={64} onChange={(event) => setForm({ ...form, release: event.target.value })} placeholder={diskTemplate ? '2022' : 'noble'} />
             </label>
           </div>
 
@@ -438,6 +453,13 @@ function CustomKVMImageModal({
             {t('镜像下载地址')}
             <input className={`${inputClass} font-mono text-xs`} value={form.url} onChange={(event) => setForm({ ...form, url: event.target.value })} placeholder={virtualization === 'lxc' ? 'https://example.com/rootfs.tar.xz' : windows ? 'https://example.com/windows.iso' : 'https://example.com/image.qcow2'} />
           </label>
+
+          {diskTemplate && (
+            <label className="block text-sm text-gray-700 dark:text-gray-200">
+              {t('镜像默认登录密码')} <span className="text-xs text-gray-400">({t('可选')})</span>
+              <input className={`${inputClass} font-mono text-xs`} value={form.default_password || ''} maxLength={128} onChange={(event) => setForm({ ...form, default_password: event.target.value })} placeholder={t('创建虚拟机后自动写入面板的登录密码')} />
+            </label>
+          )}
 
           <label className="block text-sm text-gray-700 dark:text-gray-200">
             SHA-256 <span className="text-xs text-gray-400">({t('可选')})</span>

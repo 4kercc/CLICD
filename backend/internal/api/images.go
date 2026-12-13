@@ -367,15 +367,16 @@ func HandleCustomKVMImages(w http.ResponseWriter, r *http.Request) {
 
 func handleCustomKVMImageCreate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Type        string `json:"type"`
-		Name        string `json:"name"`
-		Description string `json:"description"`
-		Distro      string `json:"distro"`
-		Release     string `json:"release"`
-		Arch        string `json:"arch"`
-		URL         string `json:"url"`
-		Provisioner string `json:"provisioner"`
-		SHA256      string `json:"sha256"`
+		Type            string `json:"type"`
+		Name            string `json:"name"`
+		Description     string `json:"description"`
+		Distro          string `json:"distro"`
+		Release         string `json:"release"`
+		Arch            string `json:"arch"`
+		URL             string `json:"url"`
+		Provisioner     string `json:"provisioner"`
+		DefaultPassword string `json:"default_password"`
+		SHA256          string `json:"sha256"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonResponse(w, http.StatusBadRequest, APIResponse{Success: false, Message: "Invalid request body"})
@@ -392,7 +393,13 @@ func handleCustomKVMImageCreate(w http.ResponseWriter, r *http.Request) {
 	req.Arch = strings.ToLower(strings.TrimSpace(req.Arch))
 	req.URL = strings.TrimSpace(req.URL)
 	req.Provisioner = strings.ToLower(strings.TrimSpace(req.Provisioner))
+	req.DefaultPassword = strings.TrimSpace(req.DefaultPassword)
 	req.SHA256 = strings.ToLower(strings.TrimSpace(req.SHA256))
+
+	if len(req.DefaultPassword) > 128 {
+		jsonResponse(w, http.StatusBadRequest, APIResponse{Success: false, Message: "default_password must not exceed 128 characters"})
+		return
+	}
 
 	if req.Name == "" || len(req.Name) > 100 {
 		jsonResponse(w, http.StatusBadRequest, APIResponse{Success: false, Message: "name must be between 1 and 100 characters"})
@@ -418,6 +425,18 @@ func handleCustomKVMImageCreate(w http.ResponseWriter, r *http.Request) {
 	} else if req.Type == config.VirtualizationKVM {
 		switch req.Provisioner {
 		case config.KVMProvisionerLinuxCloudInit:
+			if !customImageFieldPattern.MatchString(req.Distro) {
+				jsonResponse(w, http.StatusBadRequest, APIResponse{Success: false, Message: "distro contains unsupported characters"})
+				return
+			}
+			if !customImageFieldPattern.MatchString(req.Release) {
+				jsonResponse(w, http.StatusBadRequest, APIResponse{Success: false, Message: "release contains unsupported characters"})
+				return
+			}
+		case config.KVMProvisionerDiskOverlay:
+			// Ready-to-boot qcow2 template. distro/release are free-form labels
+			// (distro=windows makes the created VM use Windows defaults: SATA
+			// disk, e1000e NIC and an RDP port mapping).
 			if !customImageFieldPattern.MatchString(req.Distro) {
 				jsonResponse(w, http.StatusBadRequest, APIResponse{Success: false, Message: "distro contains unsupported characters"})
 				return
@@ -528,7 +547,7 @@ func handleCustomKVMImageCreate(w http.ResponseWriter, r *http.Request) {
 	image := config.CustomKVMImage{
 		ID: "custom-kvm-" + hex.EncodeToString(random), Name: req.Name, Description: req.Description,
 		Distro: req.Distro, Release: req.Release, Arch: req.Arch, URL: req.URL,
-		Provisioner: req.Provisioner, SHA256: req.SHA256, CreatedAt: createdAt,
+		Provisioner: req.Provisioner, DefaultPassword: req.DefaultPassword, SHA256: req.SHA256, CreatedAt: createdAt,
 	}
 	if err := config.AddCustomKVMImage(image); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, APIResponse{Success: false, Message: "failed to save custom image: " + err.Error()})
@@ -1141,6 +1160,7 @@ func HandleEnabledImages(w http.ResponseWriter, r *http.Request) {
 				result = append(result, map[string]string{
 					"id": t.ID, "name": t.Name, "distro": t.Distro, "release": t.Release, "arch": t.Arch,
 					"description": t.Description, "type": config.VirtualizationKVM, "desktop": t.Desktop,
+					"provisioner": t.Provisioner,
 				})
 			}
 		}
