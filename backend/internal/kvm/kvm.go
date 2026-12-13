@@ -1401,42 +1401,60 @@ func (m *Manager) CreateSnapshot(id int, createdBy string, scheduled bool, rotat
 	}
 
 	if isRunning {
-		// Live snapshot: keep the source image quiet while copying so the snapshot
-		// can never be a torn image.
-		//  - With Guest Agent: fsfreeze the whole copy window (application-consistent).
-		//  - Without agent: take an external disk snapshot (atomic) so the original
-		//    file becomes a quiet read-only backing, copy it, then active-blockcommit
-		//    the delta back. Falls back to a plain copy (crash-consistent at best).
+		// Live snapshot: freeze the guest only for the shortest possible window.
+		// A 180 GB qcow2 has ~1M extents, so even a reflink clone takes ~15 s;
+		// a full copy at ~450 MB/s takes ~7 minutes. Never let the latter hold
+		// the guest frozen: if reflink is unavailable, thaw BEFORE the slow copy.
+		freezeAttempted := false
 		frozen := false
+		thaw := func() {
+			if !freezeAttempted {
+				return
+			}
+			_, _ = virshCombinedOutput(30*time.Second, "qemu-agent-command", name, `{"execute":"guest-fsfreeze-thaw"}`)
+			freezeAttempted = false
+			frozen = false
+		}
 		if qemuGuestPing(name) == nil {
-			if _, err := virshCombinedOutput(10*time.Second, "qemu-agent-command", name, `{"execute":"guest-fsfreeze-freeze"}`); err == nil {
+			freezeAttempted = true
+			freezeStart := time.Now()
+			if _, err := virshCombinedOutput(60*time.Second, "qemu-agent-command", name, `{"execute":"guest-fsfreeze-freeze"}`); err == nil {
+				frozen = true
+			} else if status, statErr := virshCombinedOutput(10*time.Second, "qemu-agent-command", name, `{"execute":"guest-fsfreeze-status"}`); statErr == nil && strings.Contains(strings.ToLower(status), "frozen") {
+				// The command timed out after the guest actually froze. Treat it
+				// as frozen so the deferred thaw always runs.
 				frozen = true
 			}
+			fmt.Printf("snapshot %s: freeze attempt took %s (frozen=%v)\n", snapshotID, time.Since(freezeStart), frozen)
 		}
-		if frozen {
-			defer func() {
-				_, _ = virshCombinedOutput(10*time.Second, "qemu-agent-command", name, `{"execute":"guest-fsfreeze-thaw"}`)
-			}()
-		}
+		defer thaw()
 
-		// For QCOW2 COW layered disk, direct copy of overlay file with sparse flags is instantaneous and atomic
-		_ = frozen
-
-		// Copy config and non-disk metadata
+		// Copy config and non-disk metadata while the guest is quiet.
 		for _, file := range []string{"domain.xml", "meta-data", "user-data", "network-config", "seed.iso", "unattend.iso"} {
 			src := filepath.Join(instanceDir, file)
 			if _, err := os.Stat(src); err == nil {
 				_ = copyFile(src, filepath.Join(snapshotDir, file))
 			}
 		}
-		// Fast lightweight COW snapshot: copy overlay file preserving backing master
 		dstDisk := filepath.Join(snapshotDir, "disk.qcow2")
-		if cpOut, cpErr := exec.Command("cp", "--sparse=always", diskPath, dstDisk).CombinedOutput(); cpErr != nil {
-			if err := copyFile(diskPath, dstDisk); err != nil {
-				_ = os.RemoveAll(snapshotDir)
-				return config.Snapshot{}, fmt.Errorf("snapshot disk copy failed: %v (%s)", err, strings.TrimSpace(string(cpOut)))
+		copyStart := time.Now()
+		// Reflink is a CoW clone: fast and keeps the guest frozen for only the
+		// clone window. GNU cp rejects --reflink together with --sparse=always,
+		// hence --sparse=auto here.
+		cpOut, cpErr := exec.Command("cp", "--reflink=always", "--sparse=auto", diskPath, dstDisk).CombinedOutput()
+		if cpErr != nil {
+			// Reflink unavailable: thaw first, then do a crash-consistent sparse
+			// copy without holding the guest frozen for minutes.
+			thaw()
+			cpOut, cpErr = exec.Command("cp", "--sparse=always", diskPath, dstDisk).CombinedOutput()
+			if cpErr != nil {
+				if err := copyFile(diskPath, dstDisk); err != nil {
+					_ = os.RemoveAll(snapshotDir)
+					return config.Snapshot{}, fmt.Errorf("snapshot disk copy failed: %v (%s)", err, strings.TrimSpace(string(cpOut)))
+				}
 			}
 		}
+		fmt.Printf("snapshot %s: disk copy took %s\n", snapshotID, time.Since(copyStart))
 	} else {
 		// Cold offline snapshot
 		if err := copyTree(instanceDir, snapshotDir); err != nil {

@@ -19,7 +19,6 @@ import (
 const fsIOCFiemap = 0xC020660B
 
 const (
-	fiemapFlagSync    = 0x00000001
 	fiemapExtentLast  = 0x00000001
 	fiemapExtentShare = 0x00002000
 )
@@ -59,7 +58,7 @@ func fileAllocatedAndSharedBytes(path string) (int64, int64, error) {
 	}
 	allocated := int64(stat.Blocks) * 512
 
-	const batch = 256
+	const batch = 1024
 	headerSize := int(unsafe.Sizeof(fiemapHeader{}))
 	extentSize := int(unsafe.Sizeof(fiemapExtent{}))
 	buf := make([]byte, headerSize+batch*extentSize)
@@ -70,10 +69,10 @@ func fileAllocatedAndSharedBytes(path string) (int64, int64, error) {
 	var start uint64
 	for {
 		*header = fiemapHeader{
-			Start:        start,
-			Length:       ^uint64(0),
-			Flags:        fiemapFlagSync,
-			ExtentCount:  batch,
+			Start:       start,
+			Length:      ^uint64(0),
+			Flags:       0, // Never FIEMAP_FLAG_SYNC: a forced writeback on a busy 180 GB qcow2 can block for a very long time.
+			ExtentCount: batch,
 		}
 		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(fsIOCFiemap), uintptr(unsafe.Pointer(&buf[0]))); errno != 0 {
 			return 0, 0, errno
@@ -100,8 +99,10 @@ func fileAllocatedAndSharedBytes(path string) (int64, int64, error) {
 }
 
 // Extent maps change while the guest keeps writing, so cached measurements go
-// stale quickly; a short TTL keeps list requests from rescanning every time.
-const snapshotUniqueTTL = 20 * time.Second
+// stale quickly. A snapshot's unique bytes only grow, and the UI needs a
+// number, not a perfectly fresh one: a 10 minute TTL keeps list requests
+// instantaneous while still tracking the growth.
+const snapshotUniqueTTL = 10 * time.Minute
 
 type snapshotUniqueEntry struct {
 	unique int64
@@ -109,8 +110,12 @@ type snapshotUniqueEntry struct {
 }
 
 var (
-	snapshotUniqueMu    sync.Mutex
-	snapshotUniqueCache = map[string]snapshotUniqueEntry{}
+	snapshotUniqueMu       sync.Mutex
+	snapshotUniqueCache    = map[string]snapshotUniqueEntry{}
+	snapshotUniqueInflight = map[string]bool{}
+	// Scanning a 180 GB snapshot's extent map takes seconds and pins the disk;
+	// never more than two background scans at once.
+	snapshotUniqueSem = make(chan struct{}, 2)
 )
 
 // snapshotUniqueBytes reports how much space deleting this snapshot would free:
@@ -118,8 +123,10 @@ var (
 // freshly taken snapshot shares almost everything with the running disk, so this
 // is far smaller than SizeBytes and grows as the guest overwrites shared blocks.
 //
-// nil means "not measurable here": LXC snapshots are rootfs trees rather than a
-// single clone-able image, and filesystems without extent maps report nothing.
+// The function never blocks on the extent map: it returns the cached value (or
+// a stale one) immediately and refreshes in the background. nil means "not
+// measurable here" or "not computed yet" — the UI renders that as a dash, and
+// the next list request after the background scan shows the number.
 func snapshotUniqueBytes(snapshot *config.Snapshot) *int64 {
 	if snapshot == nil || snapshot.Path == "" || snapshot.SizeBytes <= 0 {
 		return nil
@@ -131,30 +138,45 @@ func snapshotUniqueBytes(snapshot *config.Snapshot) *int64 {
 
 	key := snapshot.ID + ":" + strconv.FormatInt(snapshot.SizeBytes, 10)
 	snapshotUniqueMu.Lock()
-	if entry, ok := snapshotUniqueCache[key]; ok && time.Since(entry.at) < snapshotUniqueTTL {
+	entry, ok := snapshotUniqueCache[key]
+	if ok && time.Since(entry.at) < snapshotUniqueTTL {
 		snapshotUniqueMu.Unlock()
 		unique := entry.unique
 		return &unique
 	}
+	var stale *int64
+	if ok {
+		unique := entry.unique
+		stale = &unique
+	}
+	if !snapshotUniqueInflight[key] {
+		snapshotUniqueInflight[key] = true
+		go func(path, cacheKey string, size int64) {
+			snapshotUniqueSem <- struct{}{}
+			defer func() {
+				<-snapshotUniqueSem
+				snapshotUniqueMu.Lock()
+				delete(snapshotUniqueInflight, cacheKey)
+				snapshotUniqueMu.Unlock()
+			}()
+			_, shared, err := fileAllocatedAndSharedBytes(path)
+			if err != nil {
+				return
+			}
+			unique := size - shared
+			if unique < 0 {
+				unique = 0
+			}
+			snapshotUniqueMu.Lock()
+			if len(snapshotUniqueCache) > 256 {
+				snapshotUniqueCache = map[string]snapshotUniqueEntry{}
+			}
+			snapshotUniqueCache[cacheKey] = snapshotUniqueEntry{unique: unique, at: time.Now()}
+			snapshotUniqueMu.Unlock()
+		}(diskPath, key, snapshot.SizeBytes)
+	}
 	snapshotUniqueMu.Unlock()
-
-	_, shared, err := fileAllocatedAndSharedBytes(diskPath)
-	if err != nil {
-		return nil
-	}
-	unique := snapshot.SizeBytes - shared
-	if unique < 0 {
-		unique = 0
-	}
-
-	snapshotUniqueMu.Lock()
-	if len(snapshotUniqueCache) > 256 {
-		snapshotUniqueCache = map[string]snapshotUniqueEntry{}
-	}
-	snapshotUniqueCache[key] = snapshotUniqueEntry{unique: unique, at: time.Now()}
-	snapshotUniqueMu.Unlock()
-
-	return &unique
+	return stale
 }
 
 func decorateSnapshotUsage(snapshots []config.Snapshot) []config.Snapshot {
